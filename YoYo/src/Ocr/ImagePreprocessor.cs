@@ -1,3 +1,4 @@
+using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -56,7 +57,7 @@ namespace YoYo.Ocr
             var result = new Bitmap(innerWidth + 2 * margin, innerHeight + 2 * margin, PixelFormat.Format32bppArgb);
             try
             {
-                Color background = source.GetPixel(0, 0);
+                Color background = EstimateBackground(source);
                 if (invert) background = Color.FromArgb(255, 255 - background.R, 255 - background.G, 255 - background.B);
 
                 using (var g = Graphics.FromImage(result))
@@ -80,6 +81,31 @@ namespace YoYo.Ocr
                 result.Dispose();
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Цвет фона по четырём углам картинки: берётся средний по яркости, поэтому один угол,
+        /// случайно попавший на букву, не окрашивает все поля в цвет текста.
+        /// </summary>
+        private static Color EstimateBackground(Bitmap source)
+        {
+            int right = source.Width - 1;
+            int bottom = source.Height - 1;
+            Color[] corners =
+            {
+                source.GetPixel(0, 0),
+                source.GetPixel(right, 0),
+                source.GetPixel(0, bottom),
+                source.GetPixel(right, bottom)
+            };
+            Array.Sort(corners, (a, b) => Luma(a).CompareTo(Luma(b)));
+            Color c = corners[1];
+            return Color.FromArgb(255, c.R, c.G, c.B);
+        }
+
+        private static double Luma(Color c)
+        {
+            return 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
         }
 
         private static ColorMatrix InvertMatrix()

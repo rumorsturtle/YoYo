@@ -11,6 +11,17 @@ namespace YoYo.Core
 
         public static void Error(Exception ex)
         {
+            Write("ERROR", ex == null ? "(нет данных об ошибке)" : ex.ToString());
+        }
+
+        /// <summary>Короткая запись о сбое, который не остановил работу (например, сервис перевода не ответил).</summary>
+        public static void Warn(string message)
+        {
+            Write("WARN", message ?? "");
+        }
+
+        private static void Write(string level, string text)
+        {
             try
             {
                 lock (Gate)
@@ -22,8 +33,7 @@ namespace YoYo.Core
                         File.Move(AppPaths.ErrorLog, AppPaths.ErrorLog + ".old", true);
 
                     File.AppendAllText(AppPaths.ErrorLog,
-                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
-                        (ex == null ? "(нет данных об ошибке)" : ex.ToString()) + "\r\n\r\n");
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + level + "\r\n" + text + "\r\n\r\n");
                 }
             }
             catch

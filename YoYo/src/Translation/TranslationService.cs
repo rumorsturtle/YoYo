@@ -5,13 +5,14 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using YoYo.Core;
 using YoYo.Translation.Providers;
 
 namespace YoYo.Translation
 {
     /// <summary>
-    /// Перевод с несколькими сервисами по очереди: если один не ответил или заблокировал,
-    /// берётся следующий. Абзацы переводятся параллельно (не более трёх запросов одновременно).
+    /// Перевод выбранным способом: одним сервисом или несколькими по очереди («Авто»).
+    /// Если сервис не ответил, берётся следующий из режима. Абзацы переводятся параллельно (не более трёх запросов одновременно).
     /// </summary>
     internal sealed class TranslationService
     {
@@ -21,29 +22,17 @@ namespace YoYo.Translation
         private const int AttemptsPerProvider = 2;
         private static readonly TimeSpan Cooldown = TimeSpan.FromSeconds(60);
 
-        private readonly ITranslationProvider[] providers =
-        {
-            new GoogleGtxProvider(),
-            new GoogleLegacyProvider(),
-            new MyMemoryProvider()
-        };
-
-        private readonly DateTime[] blockedUntil;
+        private readonly Dictionary<ITranslationProvider, DateTime> blockedUntil = new Dictionary<ITranslationProvider, DateTime>();
         private readonly Dictionary<string, string> cache = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly object gate = new object();
 
-        public TranslationService()
-        {
-            blockedUntil = new DateTime[providers.Length];
-        }
-
-        public async Task<TranslationResult> TranslateAsync(IReadOnlyList<string> paragraphs, CancellationToken ct)
+        public async Task<TranslationResult> TranslateAsync(IReadOnlyList<string> paragraphs, TranslationMode mode, CancellationToken ct)
         {
             var result = new TranslationResult();
             var limiter = new SemaphoreSlim(MaxParallelRequests);   // не держит системных ресурсов, Dispose не нужен
 
             Task<string>[] tasks = paragraphs
-                .Select(p => TranslateParagraphAsync(p, result, limiter, ct))
+                .Select(p => TranslateParagraphAsync(p, mode, result, limiter, ct))
                 .ToArray();
 
             string[] translated = await Task.WhenAll(tasks);
@@ -52,12 +41,15 @@ namespace YoYo.Translation
         }
 
         private async Task<string> TranslateParagraphAsync(
-            string paragraph, TranslationResult result, SemaphoreSlim limiter, CancellationToken ct)
+            string paragraph, TranslationMode mode, TranslationResult result, SemaphoreSlim limiter, CancellationToken ct)
         {
+            // Ключ кэша включает режим: перевод, сделанный одним сервисом, не выдаётся за перевод другого.
+            string cacheKey = mode.Id + "\u0001" + paragraph;
+
             string cached;
             lock (gate)
             {
-                if (cache.TryGetValue(paragraph, out cached))
+                if (cache.TryGetValue(cacheKey, out cached))
                 {
                     result.MarkSuccess();
                     return cached;
@@ -72,7 +64,7 @@ namespace YoYo.Translation
 
                 foreach (string chunk in TextChunker.Split(paragraph, ChunkSize))
                 {
-                    string translated = await TranslateChunkAsync(chunk, result, ct);
+                    string translated = await TranslateChunkAsync(chunk, mode, result, ct);
                     if (translated == null)
                     {
                         complete = false;
@@ -86,7 +78,7 @@ namespace YoYo.Translation
                 }
 
                 string joined = string.Join(" ", parts);
-                if (complete) Remember(paragraph, joined);
+                if (complete) Remember(cacheKey, joined);
                 return joined;
             }
             finally
@@ -95,12 +87,10 @@ namespace YoYo.Translation
             }
         }
 
-        private async Task<string> TranslateChunkAsync(string chunk, TranslationResult result, CancellationToken ct)
+        private async Task<string> TranslateChunkAsync(string chunk, TranslationMode mode, TranslationResult result, CancellationToken ct)
         {
-            foreach (int index in ProviderOrder())
+            foreach (ITranslationProvider provider in ProviderOrder(mode))
             {
-                ITranslationProvider provider = providers[index];
-
                 for (int attempt = 1; attempt <= AttemptsPerProvider; attempt++)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -109,7 +99,7 @@ namespace YoYo.Translation
                         string text = await provider.TranslateAsync(chunk, ct);
                         if (string.IsNullOrWhiteSpace(text)) throw new InvalidOperationException("пустой ответ");
 
-                        lock (gate) blockedUntil[index] = DateTime.MinValue;
+                        lock (gate) blockedUntil[provider] = DateTime.MinValue;
                         result.MarkSuccess();
                         return text.Trim();
                     }
@@ -119,35 +109,54 @@ namespace YoYo.Translation
                     }
                     catch (Exception ex)
                     {
-                        result.AddError(provider.Name + ": " + Describe(ex));
-                        if (attempt < AttemptsPerProvider) await Task.Delay(400, ct);
+                        string reason = Describe(ex);
+                        result.AddError(provider.Name + ": " + reason);
+                        Logger.Warn("Перевод, " + provider.Name + ": " + reason);
+
+                        // Повторяем только временные сбои; отказ, блокировку и таймаут повторять бессмысленно — сразу к следующему сервису.
+                        if (!IsRetryable(ex) || attempt == AttemptsPerProvider) break;
+                        await Task.Delay(400, ct);
                     }
                 }
 
-                lock (gate) blockedUntil[index] = DateTime.UtcNow + Cooldown;
+                lock (gate) blockedUntil[provider] = DateTime.UtcNow + Cooldown;
             }
             return null;
         }
 
-        /// <summary>Сервисы, которые недавно подвели, пробуем в последнюю очередь (но всё же пробуем).</summary>
-        private List<int> ProviderOrder()
+        /// <summary>Порядок сервисов режима; недавно подводившие пробуются в последнюю очередь (но всё же пробуются).</summary>
+        private List<ITranslationProvider> ProviderOrder(TranslationMode mode)
         {
             DateTime now = DateTime.UtcNow;
             lock (gate)
             {
-                return Enumerable.Range(0, providers.Length)
-                    .OrderBy(i => blockedUntil[i] > now ? 1 : 0)
+                return mode.Providers
+                    .OrderBy(p => IsBlocked(p, now) ? 1 : 0)
                     .ToList();
             }
         }
 
-        private void Remember(string source, string translation)
+        private bool IsBlocked(ITranslationProvider provider, DateTime now)
+        {
+            DateTime until;
+            return blockedUntil.TryGetValue(provider, out until) && until > now;
+        }
+
+        private void Remember(string key, string translation)
         {
             lock (gate)
             {
                 if (cache.Count >= CacheLimit) cache.Clear();   // кэш ограничен, память не растёт
-                cache[source] = translation;
+                cache[key] = translation;
             }
+        }
+
+        private static bool IsRetryable(Exception ex)
+        {
+            var translation = ex as TranslationException;
+            if (translation != null) return translation.Retry;
+            if (ex is TaskCanceledException || ex is TimeoutException) return false;   // нет ответа — повтор вряд ли поможет
+            return ex is HttpRequestException;                                          // обрыв соединения — бывает временным
         }
 
         private static string Describe(Exception ex)

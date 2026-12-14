@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Windows.Forms;
 using YoYo.Core;
 using YoYo.Hotkeys;
+using YoYo.Ocr;
+using YoYo.Ocr.Tesseract;
+using YoYo.Translation;
 using YoYo.UI;
 
 namespace YoYo.Shell
@@ -25,6 +28,8 @@ namespace YoYo.Shell
         private ToolStripMenuItem pauseItem;
         private Font supportFont;   // жирный шрифт пункта «Поддержать автора»; освобождается при выходе
 
+        private static readonly string DefaultTrayText = AppInfo.Name + " " + AppInfo.Version + " — переводчик с экрана";
+
         private bool paused;
         private bool cleanedUp;
 
@@ -40,7 +45,7 @@ namespace YoYo.Shell
             menu = BuildMenu();
             tray = new NotifyIcon();
             tray.Icon = icon;
-            tray.Text = AppInfo.Name + " " + AppInfo.Version + " — переводчик с экрана";
+            tray.Text = DefaultTrayText;
             tray.ContextMenuStrip = menu;
             tray.MouseDoubleClick += (s, e) => { if (e.Button == MouseButtons.Left) TogglePause(); };
             tray.Visible = true;
@@ -60,8 +65,14 @@ namespace YoYo.Shell
         private bool RegisterCurrentHotkey(bool quiet)
         {
             if (paused) return true;
-            if (hotkeys.Register(settings.Hotkey)) return true;
+            if (hotkeys.Register(settings.Hotkey))
+            {
+                SetTrayText(DefaultTrayText);
+                return true;
+            }
 
+            // Всплывающую подсказку Windows может скрыть, поэтому причину пишем и в подпись значка.
+            SetTrayText(AppInfo.Name + ": клавиша занята, выберите другую");
             if (!quiet)
                 Notify("Не удалось занять клавишу " + settings.Hotkey + ": возможно, её уже использует другая программа. " +
                        "Выберите другую в меню значка («Кнопка»).", ToolTipIcon.Warning);
@@ -126,6 +137,8 @@ namespace YoYo.Shell
         {
             var result = new ContextMenuStrip();
             result.Items.Add(BuildHotkeyMenu());
+            result.Items.Add(BuildOcrMenu());
+            result.Items.Add(BuildTranslatorMenu());
             result.Items.Add(BuildFontMenu());
             result.Items.Add(BuildSchemeMenu());
 
@@ -199,6 +212,86 @@ namespace YoYo.Shell
                 : "своя: " + settings.Hotkey + " (изменить…)";
         }
 
+        private ToolStripMenuItem BuildOcrMenu()
+        {
+            var engines = workflow.OcrEngines;
+            var names = new string[engines.Count];
+            int selected = 0;
+            for (int i = 0; i < names.Length; i++)
+            {
+                names[i] = engines[i].Name;
+                if (engines[i].Id == settings.OcrEngineId) selected = i;
+            }
+
+            return BuildRadioMenu("Распознавание", names,
+                () => selected,
+                index =>
+                {
+                    IOcrEngine engine = workflow.OcrEngines[index];
+
+                    // Tesseract ставится отдельно: если его нет, спрашиваем путь. Отказ оставляет прежний движок.
+                    if (engine.Id == ServiceIds.OcrTesseract && !EnsureTesseractReady()) return false;
+
+                    selected = index;
+                    settings.OcrEngineId = engine.Id;
+                    return true;
+                });
+        }
+
+        private ToolStripMenuItem BuildTranslatorMenu()
+        {
+            var names = new string[TranslationMode.All.Length];
+            int selected = 0;
+            for (int i = 0; i < names.Length; i++)
+            {
+                names[i] = TranslationMode.All[i].Name;
+                if (TranslationMode.All[i].Id == settings.TranslatorId) selected = i;
+            }
+
+            return BuildRadioMenu("Перевод", names,
+                () => selected,
+                index =>
+                {
+                    selected = index;
+                    settings.TranslatorId = TranslationMode.All[index].Id;
+                    return true;
+                });
+        }
+
+        /// <summary>
+        /// Проверяет, что Tesseract найден и его данные на месте. Если нет — открывает окно с пояснением,
+        /// что скачать, и просит указать папку. Возвращает false, если пользователь отказался.
+        /// </summary>
+        private bool EnsureTesseractReady()
+        {
+            TesseractInstall found = TesseractLocator.Find(settings.TesseractDir);
+            if (found.IsReady) return true;
+
+            hotkeys.Unregister();   // пока открыто окно, горячая клавиша не должна запускать выделение
+            try
+            {
+                string initial = found.ExePath != null ? Path.GetDirectoryName(found.ExePath) : settings.TesseractDir;
+                using (var dialog = new TesseractSetupDialog(initial))
+                {
+                    if (dialog.ShowDialog() != DialogResult.OK) return false;
+
+                    settings.TesseractDir = dialog.SelectedFolder;
+                    settings.Save();
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex);
+                Notify("Не удалось открыть окно настройки Tesseract: " + ex.Message, ToolTipIcon.Warning);
+                return false;
+            }
+            finally
+            {
+                RegisterCurrentHotkey(true);
+            }
+        }
+
         private ToolStripMenuItem BuildFontMenu()
         {
             var names = new string[AppSettings.FontSizes.Length];
@@ -210,7 +303,11 @@ namespace YoYo.Shell
 
             return BuildRadioMenu("Шрифт", names,
                 () => Array.IndexOf(AppSettings.FontSizes, settings.FontSize),
-                index => settings.FontSize = AppSettings.FontSizes[index]);
+                index =>
+                {
+                    settings.FontSize = AppSettings.FontSizes[index];
+                    return true;
+                });
         }
 
         private ToolStripMenuItem BuildSchemeMenu()
@@ -220,11 +317,15 @@ namespace YoYo.Shell
 
             return BuildRadioMenu("Цвет", names,
                 () => settings.SchemeIndex,
-                index => settings.SchemeIndex = index);
+                index =>
+                {
+                    settings.SchemeIndex = index;
+                    return true;
+                });
         }
 
-        /// <summary>Подменю с одним выбранным пунктом; после выбора настройки сохраняются.</summary>
-        private ToolStripMenuItem BuildRadioMenu(string title, string[] names, Func<int> getSelected, Action<int> onSelect)
+        /// <summary>Подменю с одним выбранным пунктом; после выбора настройки сохраняются. Если onSelect вернул false, выбор отменяется.</summary>
+        private ToolStripMenuItem BuildRadioMenu(string title, string[] names, Func<int> getSelected, Func<int, bool> onSelect)
         {
             var root = new ToolStripMenuItem(title);
             var items = new List<ToolStripMenuItem>();
@@ -237,7 +338,8 @@ namespace YoYo.Shell
                 item.Checked = index == current;
                 item.Click += (s, e) =>
                 {
-                    onSelect(index);
+                    if (!onSelect(index)) return;
+
                     settings.Save();
                     for (int k = 0; k < items.Count; k++) items[k].Checked = k == index;
                 };
@@ -248,6 +350,13 @@ namespace YoYo.Shell
         }
 
         // ---------- Пауза, выход, уведомления ----------
+
+        /// <summary>Подпись значка в трее (Windows принимает не больше 63 символов).</summary>
+        private void SetTrayText(string text)
+        {
+            if (cleanedUp || tray == null) return;
+            tray.Text = text.Length > 63 ? text.Substring(0, 63) : text;
+        }
 
         private void TogglePause()
         {
@@ -269,15 +378,8 @@ namespace YoYo.Shell
 
         private void OpenSupportPage()
         {
-            try
-            {
-                Process.Start(new ProcessStartInfo(AppInfo.SupportUrl) { UseShellExecute = true });
-            }
-            catch (Exception ex)
-            {
-                Logger.Error(ex);
+            if (!ExternalLinks.TryOpen(AppInfo.SupportUrl))
                 Notify("Не удалось открыть браузер. Ссылка: " + AppInfo.SupportUrl, ToolTipIcon.Warning);
-            }
         }
 
         private void ExitApplication()

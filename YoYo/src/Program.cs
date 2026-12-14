@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using YoYo.Core;
 using YoYo.Shell;
@@ -29,10 +30,26 @@ namespace YoYo
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += (s, e) => Logger.Error(e.Exception);
                 AppDomain.CurrentDomain.UnhandledException += (s, e) => Logger.Error(e.ExceptionObject as Exception);
-
-                using (var host = new TrayHost())
+                TaskScheduler.UnobservedTaskException += (s, e) =>
                 {
-                    Application.Run(host);
+                    Logger.Error(e.Exception);
+                    e.SetObserved();
+                };
+
+                try
+                {
+                    using (var host = new TrayHost())
+                    {
+                        Application.Run(host);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // Сбой при запуске не должен оставаться тишиной: без значка в трее пользователь не поймёт, что случилось.
+                    Logger.Error(ex);
+                    MessageBox.Show("YoYo не смогла запуститься.\r\n\r\n" + ex.Message +
+                                    "\r\n\r\nПодробности записаны в файл:\r\n" + AppPaths.ErrorLog,
+                        "YoYo", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
         }

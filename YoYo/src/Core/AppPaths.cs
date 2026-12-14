@@ -11,5 +11,11 @@ namespace YoYo.Core
 
         public static readonly string SettingsFile = Path.Combine(DataDir, "settings.json");
         public static readonly string ErrorLog = Path.Combine(DataDir, "error.log");
+
+        /// <summary>
+        /// Сюда пользователь кладёт файл eng.traineddata (данные Tesseract, вариант best).
+        /// Папка лежит в профиле пользователя, поэтому права администратора не нужны.
+        /// </summary>
+        public static readonly string TessdataDir = Path.Combine(DataDir, "tessdata");
     }
 }

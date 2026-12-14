@@ -16,6 +16,7 @@ namespace YoYo.UI
         private readonly TextBox textBox;
         private readonly ContextMenuStrip noMenu = new ContextMenuStrip();
         private readonly OutsideClickHook outsideClick;
+        private readonly Pen borderPen;   // перо рамки создаётся один раз, а не при каждой перерисовке
 
         private Rectangle anchor = new Rectangle(100, 100, 400, 50);
         private Font textFont;
@@ -40,6 +41,7 @@ namespace YoYo.UI
             Padding = new Padding(12);
             BackColor = settings.Scheme.Back;
             ForeColor = settings.Scheme.Fore;
+            borderPen = new Pen(Color.FromArgb(160, settings.Scheme.Fore));
 
             textBox = new TextBox();
             textBox.Multiline = true;
@@ -128,8 +130,7 @@ namespace YoYo.UI
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            using (var pen = new Pen(Color.FromArgb(160, settings.Scheme.Fore)))
-                e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            e.Graphics.DrawRectangle(borderPen, 0, 0, Width - 1, Height - 1);
         }
 
         protected override void Dispose(bool disposing)
@@ -138,6 +139,7 @@ namespace YoYo.UI
             {
                 outsideClick.Dispose();
                 noMenu.Dispose();
+                borderPen.Dispose();
                 if (textFont != null)
                 {
                     textFont.Dispose();

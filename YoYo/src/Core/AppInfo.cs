@@ -4,7 +4,7 @@ namespace YoYo.Core
     internal static class AppInfo
     {
         public const string Name = "YoYo";
-        public const string Version = "1.0";
+        public const string Version = "2.0";
         public const string SupportUrl = "https://boosty.to/turtlerumors/donate";
     }
 }
